@@ -22,7 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Installera OCI CLI
-        run: pip install oci-cli
+        run: |
+          pip install oci-cli
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          oci --version
 
       - name: Konfigurera
         run: |
@@ -38,6 +42,11 @@ jobs:
           EOF
           oci setup repair-file-permissions --file ~/.oci/config
           oci setup repair-file-permissions --file ~/.oci/key.pem
+          head -n1 ~/.oci/key.pem
+          tail -n1 ~/.oci/key.pem
+
+      - name: Testa inloggning
+        run: oci os ns get
 
       - name: Forsok skapa instans
         env:
@@ -48,8 +57,9 @@ jobs:
             R=$(oci resource-manager job create-apply-job --stack-id "$S" \
               --execution-plan-strategy AUTO_APPROVED \
               --wait-for-state SUCCEEDED --wait-for-state FAILED \
-              --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true)
+              --query 'data."lifecycle-state"' --raw-output || true)
             echo "$(date -u '+%H:%M') $NAMN: ${R:-FEL}"
+            if [ -z "$R" ]; then echo "Anropet misslyckades, se felet ovan."; exit 1; fi
             if [ "$R" = "SUCCEEDED" ]; then
               echo "KLART! Instans skapad med $NAMN-stacken."
               gh workflow disable oracle-retry -R "$GITHUB_REPOSITORY"
