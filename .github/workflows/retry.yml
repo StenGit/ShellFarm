@@ -8,6 +8,7 @@ permissions:
 concurrency: oracle-retry
 
 env:
+  SUPPRESS_LABEL_WARNING: "True"
   OCI_USER: ocid1.user.oc1..aaaaaaaapikfct5x4ngnjmh3mxjs6g2roieq7dsl6wk6mj7zfunoba3wuffq
   OCI_FINGERPRINT: fa:b5:87:46:c2:1d:3c:e5:d7:d3:4d:92:07:b4:e2:15
   OCI_TENANCY: ocid1.tenancy.oc1..aaaaaaaa3api4xruufvljwiux2jc3osf7eqpw446upzbrkvpgygyxvblg7qa
@@ -66,13 +67,28 @@ jobs:
               return 1
             fi
 
-            # 2. Starta jobbet utan att vänta, så att vi alltid har jobb-id:t
-            local JOBB
-            if ! JOBB=$(oci resource-manager job create-apply-job --stack-id "$S" \
-                  --execution-plan-strategy AUTO_APPROVED \
-                  --query 'data.id' --raw-output); then
-              echo "$(date -u '+%H:%M') $NAMN: kunde inte skapa jobb (se felet ovan)"
-              OVANTAT=1
+            # 2. Starta jobbet utan att vänta, så att vi alltid har jobb-id:t.
+            #    Vid 429 (TooManyRequests) väntar vi och försöker igen.
+            local JOBB="" FORSOK
+            for FORSOK in 1 2 3; do
+              if JOBB=$(oci resource-manager job create-apply-job --stack-id "$S" \
+                    --execution-plan-strategy AUTO_APPROVED \
+                    --query 'data.id' --raw-output 2>/tmp/fel.txt); then
+                break
+              fi
+              JOBB=""
+              if grep -q "TooManyRequests" /tmp/fel.txt; then
+                echo "$(date -u '+%H:%M') $NAMN: för många anrop (429), väntar 90 s (försök $FORSOK/3)"
+                sleep 90
+              else
+                echo "$(date -u '+%H:%M') $NAMN: kunde inte skapa jobb:"
+                cat /tmp/fel.txt
+                OVANTAT=1
+                return 1
+              fi
+            done
+            if [ -z "$JOBB" ]; then
+              echo "  -> fortfarande 429, provar nästa körning (räknas inte som fel)"
               return 1
             fi
 
@@ -107,6 +123,7 @@ jobs:
           }
 
           forsok STOR "$STACK_STOR" && exit 0
+          sleep 60   # andrum mellan stackarna, minskar risken för 429
           forsok LITEN "$STACK_LITEN" && exit 0
 
           # Rött kryss i Actions bara om något annat än kapacitetsbrist gick fel
