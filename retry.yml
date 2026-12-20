@@ -1,0 +1,58 @@
+name: oracle-retry
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+permissions:
+  actions: write
+concurrency: oracle-retry
+
+env:
+  OCI_USER: ocid1.user.oc1..aaaaaaaapikfct5x4ngnjmh3mxjs6g2roieq7dsl6wk6mj7zfunoba3wuffq
+  OCI_FINGERPRINT: fa:b5:87:46:c2:1d:3c:e5:d7:d3:4d:92:07:b4:e2:15
+  OCI_TENANCY: ocid1.tenancy.oc1..aaaaaaaa3api4xruufvljwiux2jc3osf7eqpw446upzbrkvpgygyxvblg7qa
+  OCI_REGION: eu-stockholm-1
+  # 2 OCPU / 12 GB
+  STACK_STOR: ocid1.ormstack.oc1.eu-stockholm-1.amaaaaaadx6kzdqa2m4ecmpvhledhfvqvebbzizj54gh2aviixq5be6rrgda
+  # 1 OCPU / 6 GB
+  STACK_LITEN: ocid1.ormstack.oc1.eu-stockholm-1.amaaaaaadx6kzdqaethtazsfkiapqapwlsgulvjanfp7ly6xt4eg2yn7hdoq
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installera OCI CLI
+        run: pip install oci-cli
+
+      - name: Konfigurera
+        run: |
+          mkdir -p ~/.oci
+          echo "${{ secrets.OCI_KEY }}" > ~/.oci/key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY
+          region=$OCI_REGION
+          key_file=~/.oci/key.pem
+          EOF
+          oci setup repair-file-permissions --file ~/.oci/config
+          oci setup repair-file-permissions --file ~/.oci/key.pem
+
+      - name: Forsok skapa instans
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for NAMN in STOR LITEN; do
+            if [ "$NAMN" = "STOR" ]; then S="$STACK_STOR"; else S="$STACK_LITEN"; fi
+            R=$(oci resource-manager job create-apply-job --stack-id "$S" \
+              --execution-plan-strategy AUTO_APPROVED \
+              --wait-for-state SUCCEEDED --wait-for-state FAILED \
+              --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true)
+            echo "$(date -u '+%H:%M') $NAMN: ${R:-FEL}"
+            if [ "$R" = "SUCCEEDED" ]; then
+              echo "KLART! Instans skapad med $NAMN-stacken."
+              gh workflow disable oracle-retry -R "$GITHUB_REPOSITORY"
+              exit 0
+            fi
+          done
