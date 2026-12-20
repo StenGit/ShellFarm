@@ -20,18 +20,19 @@ env:
 jobs:
   apply:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Installera OCI CLI
         run: |
-          pip install oci-cli
+          pip install --quiet oci-cli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          oci --version
 
       - name: Konfigurera
+        env:
+          OCI_KEY: ${{ secrets.OCI_KEY }}
         run: |
           mkdir -p ~/.oci
-          echo "${{ secrets.OCI_KEY }}" > ~/.oci/key.pem
+          printf '%s\n' "$OCI_KEY" > ~/.oci/key.pem
           cat > ~/.oci/config <<EOF
           [DEFAULT]
           user=$OCI_USER
@@ -42,8 +43,6 @@ jobs:
           EOF
           oci setup repair-file-permissions --file ~/.oci/config
           oci setup repair-file-permissions --file ~/.oci/key.pem
-          head -n1 ~/.oci/key.pem
-          tail -n1 ~/.oci/key.pem
 
       - name: Testa inloggning
         run: oci os ns get
@@ -52,17 +51,63 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for NAMN in STOR LITEN; do
-            if [ "$NAMN" = "STOR" ]; then S="$STACK_STOR"; else S="$STACK_LITEN"; fi
-            R=$(oci resource-manager job create-apply-job --stack-id "$S" \
-              --execution-plan-strategy AUTO_APPROVED \
-              --wait-for-state SUCCEEDED --wait-for-state FAILED \
-              --query 'data."lifecycle-state"' --raw-output || true)
-            echo "$(date -u '+%H:%M') $NAMN: ${R:-FEL}"
-            if [ -z "$R" ]; then echo "Anropet misslyckades, se felet ovan."; exit 1; fi
+          OVANTAT=0
+
+          forsok() {
+            local NAMN=$1 S=$2
+
+            # 1. Hoppa över stacken om ett jobb redan pågår (annars ger OCI 409-fel)
+            local PAGAR
+            PAGAR=$(oci resource-manager job list --stack-id "$S" --all \
+              --query "length(data[?\"lifecycle-state\"=='IN_PROGRESS' || \"lifecycle-state\"=='ACCEPTED'])" \
+              --raw-output 2>/dev/null)
+            if [ "${PAGAR:-0}" != "0" ]; then
+              echo "$(date -u '+%H:%M') $NAMN: ett jobb pågår redan, hoppar över"
+              return 1
+            fi
+
+            # 2. Starta jobbet utan att vänta, så att vi alltid har jobb-id:t
+            local JOBB
+            if ! JOBB=$(oci resource-manager job create-apply-job --stack-id "$S" \
+                  --execution-plan-strategy AUTO_APPROVED \
+                  --query 'data.id' --raw-output); then
+              echo "$(date -u '+%H:%M') $NAMN: kunde inte skapa jobb (se felet ovan)"
+              OVANTAT=1
+              return 1
+            fi
+
+            # 3. Vänta själva, max ~15 min
+            local R=""
+            for _ in $(seq 1 60); do
+              R=$(oci resource-manager job get --job-id "$JOBB" \
+                --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true)
+              case "$R" in SUCCEEDED|FAILED|CANCELED) break ;; esac
+              sleep 15
+            done
+            echo "$(date -u '+%H:%M') $NAMN: ${R:-OKÄNT}"
+
             if [ "$R" = "SUCCEEDED" ]; then
               echo "KLART! Instans skapad med $NAMN-stacken."
               gh workflow disable oracle-retry -R "$GITHUB_REPOSITORY"
-              exit 0
+              return 0
             fi
-          done
+
+            # 4. Ta reda på VARFÖR det misslyckades
+            local LOGG
+            LOGG=$(oci resource-manager job get-job-logs-content --job-id "$JOBB" \
+              --query data --raw-output 2>/dev/null || true)
+            if echo "$LOGG" | grep -qi "out of host capacity\|out of capacity"; then
+              echo "  -> slut på kapacitet (normalt, försöker igen nästa körning)"
+            else
+              echo "  -> OVÄNTAT FEL, sista raderna i loggen:"
+              echo "$LOGG" | tail -n 25
+              OVANTAT=1
+            fi
+            return 1
+          }
+
+          forsok STOR "$STACK_STOR" && exit 0
+          forsok LITEN "$STACK_LITEN" && exit 0
+
+          # Rött kryss i Actions bara om något annat än kapacitetsbrist gick fel
+          exit $OVANTAT
