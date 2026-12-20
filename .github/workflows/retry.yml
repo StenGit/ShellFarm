@@ -1,11 +1,13 @@
 name: oracle-retry
+# Startas externt av cron-job.org via GitHubs API (workflow_dispatch),
+# eller manuellt med "Run workflow".
 on:
-  schedule:
-    - cron: "*/20 * * * *"
   workflow_dispatch:
 permissions:
   actions: write
-concurrency: oracle-retry
+concurrency:
+  group: oracle-retry
+  cancel-in-progress: false
 
 env:
   SUPPRESS_LABEL_WARNING: "True"
@@ -21,7 +23,7 @@ env:
 jobs:
   apply:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - name: Installera OCI CLI
         run: |
@@ -57,7 +59,7 @@ jobs:
           forsok() {
             local NAMN=$1 S=$2
 
-            # 1. Hoppa över stacken om ett jobb redan pågår (annars ger OCI 409-fel)
+            # 1. Hoppa över om ett jobb redan pågår på stacken
             local PAGAR
             PAGAR=$(oci resource-manager job list --stack-id "$S" --all \
               --query "length(data[?\"lifecycle-state\"=='IN_PROGRESS' || \"lifecycle-state\"=='ACCEPTED'])" \
@@ -67,32 +69,22 @@ jobs:
               return 1
             fi
 
-            # 2. Starta jobbet utan att vänta, så att vi alltid har jobb-id:t.
-            #    Vid 429 (TooManyRequests) väntar vi och försöker igen.
-            local JOBB="" FORSOK
-            for FORSOK in 1 2 3; do
-              if JOBB=$(oci resource-manager job create-apply-job --stack-id "$S" \
-                    --execution-plan-strategy AUTO_APPROVED \
-                    --query 'data.id' --raw-output 2>/tmp/fel.txt); then
-                break
-              fi
-              JOBB=""
+            # 2. Starta jobbet
+            local JOBB
+            if ! JOBB=$(oci resource-manager job create-apply-job --stack-id "$S" \
+                  --execution-plan-strategy AUTO_APPROVED \
+                  --query 'data.id' --raw-output 2>/tmp/fel.txt); then
               if grep -q "TooManyRequests" /tmp/fel.txt; then
-                echo "$(date -u '+%H:%M') $NAMN: för många anrop (429), väntar 90 s (försök $FORSOK/3)"
-                sleep 90
+                echo "$(date -u '+%H:%M') $NAMN: rate limit (429), provar nästa körning"
               else
                 echo "$(date -u '+%H:%M') $NAMN: kunde inte skapa jobb:"
                 cat /tmp/fel.txt
                 OVANTAT=1
-                return 1
               fi
-            done
-            if [ -z "$JOBB" ]; then
-              echo "  -> fortfarande 429, provar nästa körning (räknas inte som fel)"
               return 1
             fi
 
-            # 3. Vänta själva, max ~15 min
+            # 3. Vänta på resultatet, max ~15 min
             local R=""
             for _ in $(seq 1 60); do
               R=$(oci resource-manager job get --job-id "$JOBB" \
@@ -108,12 +100,14 @@ jobs:
               return 0
             fi
 
-            # 4. Ta reda på VARFÖR det misslyckades
+            # 4. Varför misslyckades det?
             local LOGG
             LOGG=$(oci resource-manager job get-job-logs-content --job-id "$JOBB" \
               --query data --raw-output 2>/dev/null || true)
             if echo "$LOGG" | grep -qi "out of host capacity\|out of capacity"; then
-              echo "  -> slut på kapacitet (normalt, försöker igen nästa körning)"
+              echo "  -> slut på kapacitet (normalt)"
+            elif echo "$LOGG" | grep -qi "TooManyRequests\|429"; then
+              echo "  -> rate limit hos Oracle (normalt, provar nästa körning)"
             else
               echo "  -> OVÄNTAT FEL, sista raderna i loggen:"
               echo "$LOGG" | tail -n 25
@@ -122,9 +116,23 @@ jobs:
             return 1
           }
 
-          forsok STOR "$STACK_STOR" && exit 0
-          sleep 60   # andrum mellan stackarna, minskar risken för 429
-          forsok LITEN "$STACK_LITEN" && exit 0
+          # Säkerhetsspärr: finns det redan en A1-instans gör vi ingenting
+          ANTAL=$(oci compute instance list --compartment-id "$OCI_TENANCY" --all \
+            --query "length(data[?shape=='VM.Standard.A1.Flex' && \"lifecycle-state\"!='TERMINATED'])" \
+            --raw-output 2>/dev/null)
+          if [ "${ANTAL:-0}" != "0" ]; then
+            echo "Det finns redan en A1-instans. Stänger av arbetsflödet."
+            gh workflow disable oracle-retry -R "$GITHUB_REPOSITORY"
+            exit 0
+          fi
 
-          # Rött kryss i Actions bara om något annat än kapacitetsbrist gick fel
+          # En stack per körning, varannan gång stor och varannan liten.
+          # Två försök direkt efter varandra triggar Oracles rate limit.
+          if [ $(( GITHUB_RUN_NUMBER % 2 )) -eq 0 ]; then
+            forsok STOR "$STACK_STOR" && exit 0
+          else
+            forsok LITEN "$STACK_LITEN" && exit 0
+          fi
+
+          # Rött kryss bara om något annat än kapacitet/rate limit gick fel
           exit $OVANTAT
